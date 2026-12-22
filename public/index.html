@@ -1,0 +1,1195 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WWVB Emulator</title>
+<meta name="description" content="Sync a radio-controlled watch from your phone's speaker where no WWVB signal reaches.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f2ee" id="meta-theme">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d5c55'/%3E%3Cpath d='M10 40h6V24h4v16h6V24h10v16h4V24h14' fill='none' stroke='%23f4f1ea' stroke-width='4' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+<script>
+  // Apply the stored theme before first paint.
+  try { var t = localStorage.getItem('wwvb.theme'); if (t) document.documentElement.dataset.theme = JSON.parse(t); } catch (e) {}
+</script>
+<style>
+  /* Warm-grey instrument palette, one teal signal colour. */
+  :root {
+    --bg: #f4f2ee; --surface: #e9e6e0; --rule: #d2cdc5; --tick: #c9c3ba; --edge: #8f887e;
+    --ink: #1e1b18; --ink-2: #5f5951; --ink-3: #6f6960;
+    --signal: #0c6a64;
+    --disc: #1e1b18; --disc-ink: #f4f2ee; --disc-ring: #1e1b18;
+    --warn: #8a4b00; --bad: #a3231b;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+    color-scheme: light;
+  }
+  /* Dark palette (tuned, not inverted): keep this block and the prefers-color-scheme copy below identical. */
+  :root[data-theme="dark"] {
+    --bg: #151412; --surface: #211f1c; --rule: #37332e; --tick: #3e3a34; --edge: #7a7369;
+    --ink: #ece8e2; --ink-2: #a8a197; --ink-3: #958e84;
+    --signal: #45a89e;
+    --disc: #2c2925; --disc-ink: #ece8e2; --disc-ring: #a8a197;
+    --warn: #e6ad5c; --bad: #ef978e;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root[data-theme="system"] {
+      --bg: #151412; --surface: #211f1c; --rule: #37332e; --tick: #3e3a34; --edge: #7a7369;
+      --ink: #ece8e2; --ink-2: #a8a197; --ink-3: #958e84;
+      --signal: #45a89e;
+      --disc: #2c2925; --disc-ink: #ece8e2; --disc-ring: #a8a197;
+      --warn: #e6ad5c; --bad: #ef978e;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); }
+  body { font: 400 15px/1.45 var(--sans); -webkit-font-smoothing: antialiased; }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  [hidden] { display: none !important; }
+
+  /* The first screen: everything fits 390x844 without scrolling. */
+  .app {
+    width: 100%; max-width: 430px; margin: 0 auto;
+    padding: max(10px, env(safe-area-inset-top)) max(22px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(22px, env(safe-area-inset-left));
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; min-height: 100dvh;
+  }
+
+  /* Top bar */
+  header { width: 100%; display: flex; align-items: center; justify-content: space-between; }
+  .brand { font: 600 13px/1 var(--mono); letter-spacing: 0.18em; margin: 0; }
+  .seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 8px; padding: 2px; margin: 0; }
+  .seg legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .seg input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+  .seg label {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 44px; min-height: 44px; padding: 0 9px; border-radius: 6px;
+    font: 500 12px/1 var(--sans); letter-spacing: 0.02em; color: var(--ink-2); cursor: pointer; user-select: none;
+  }
+  .seg input:checked + label { background: var(--surface); color: var(--ink); }
+  .seg input:focus-visible + label { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+  /* Readout */
+  .readout { text-align: center; margin-top: 14px; }
+  .label { font: 500 11px/1 var(--sans); letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink-2); }
+  .utc { font: 500 52px/1 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.03em; margin: 10px 0 8px; }
+  .local { font: 400 13px/1.3 var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+  /* Dial: 60 ticks of the real frame around the Start/Stop control. */
+  .spacer { flex: 1 1 auto; min-height: 12px; }
+  .spacer.top { flex: 0 1 28px; min-height: 6px; }
+  .dial { position: relative; width: min(330px, calc(100vw - 32px)); aspect-ratio: 1; margin: 0 0 4px; flex: none; }
+  .ring { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .cell { stroke: var(--tick); stroke-width: 2; stroke-linecap: round; }
+  .cell.m { stroke-width: 2.4; }
+  .cell.past { stroke: var(--signal); }
+  .cell.now { stroke: var(--ink); stroke-width: 3.2; }
+  .control {
+    position: absolute; left: 7.576%; top: 7.576%; width: 84.848%; height: 84.848%; border-radius: 50%;
+    appearance: none; margin: 0; padding: 0; cursor: pointer;
+    font: 400 40px/1 var(--sans); letter-spacing: -0.01em;
+    border: 2px solid var(--disc-ring); background: var(--disc); color: var(--disc-ink);
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* Transmitting: an open dial whose ring stays well above 3:1 against the page. */
+  .control[aria-pressed="true"] { background: var(--bg); color: var(--ink); border-color: var(--ink-2); padding-bottom: 26px; }
+  .control:focus-visible { outline: 2px solid var(--ink); outline-offset: 5px; }
+  .elapsed {
+    position: absolute; left: 0; right: 0; top: 196px; text-align: center; pointer-events: none;
+    font: 400 13px/1 var(--mono); color: var(--ink-2); font-variant-numeric: tabular-nums;
+  }
+  .caption { font: 400 12px/1.3 var(--sans); color: var(--ink-2); margin: 0 0 10px; text-align: center; }
+
+  /* Status and sync chip */
+  .statusline { display: flex; align-items: center; justify-content: center; gap: 9px; font-size: 15px; min-height: 24px; margin: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); flex: none; }
+  .statusline[data-live="1"] .dot { background: var(--signal); }
+  .chip {
+    margin-top: 10px; display: inline-flex; align-items: center; gap: 8px; max-width: 100%;
+    min-height: 44px; padding: 6px 16px; border-radius: 22px;
+    border: 1px solid var(--edge); background: transparent; color: var(--ink-2);
+    font: 400 13px/1.3 var(--sans); font-variant-numeric: tabular-nums; text-align: center; cursor: pointer;
+  }
+  .chip[data-level="warn"] { color: var(--warn); border-color: var(--warn); }
+  .chip[data-level="bad"] { color: var(--bad); border-color: var(--bad); }
+  .detail { font-size: 13px; color: var(--ink-2); text-align: center; margin: 10px 0 0; max-width: 36ch; text-wrap: balance; }
+  .detail:empty { display: none; }
+  .note { border: 1px solid var(--warn); color: var(--ink); border-radius: 10px; padding: 8px 12px; margin: 10px 0 0; font-size: 13px; }
+
+  /* Bottom: one reminder line and the two quiet links */
+  .setup { font-size: 13px; color: var(--ink-2); text-align: center; margin: 0; text-wrap: balance; }
+  .links { display: flex; gap: 6px; justify-content: center; margin-top: 4px; }
+  .links a {
+    display: inline-flex; align-items: center; min-height: 44px; padding: 0 10px;
+    font-size: 14px; color: var(--ink); text-decoration: underline; text-decoration-color: var(--rule);
+    text-underline-offset: 4px; text-decoration-thickness: 1px;
+  }
+  .links a.quiet { color: var(--ink-2); text-decoration: none; }
+
+  /* Below the first screen: the how-to card and the Diagnostics drawer */
+  .more { max-width: 34rem; margin: 0 auto; padding: 8px 16px max(24px, env(safe-area-inset-bottom)); }
+  .card { border: 1px solid var(--rule); border-radius: 14px; padding: 4px 16px 12px; margin: 0 0 14px; scroll-margin-top: 12px; }
+  details.card > summary { cursor: pointer; list-style: none; font-weight: 600; display: flex; justify-content: space-between; align-items: center; min-height: 44px; }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary::after { content: "+"; font: 1.2rem var(--mono); color: var(--ink-2); }
+  details.card[open] > summary::after { content: "\2212"; }
+  details.card[open] > summary { margin-bottom: 4px; }
+  ol.steps { padding-left: 1.3em; margin: 0; }
+  ol.steps li { margin: 6px 0; }
+  .safety { margin: 10px 0 4px; }
+  .small { font-size: 0.85rem; color: var(--ink-2); }
+  dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0 0 12px; font-size: 0.88rem; }
+  dl.kv dt { color: var(--ink-2); }
+  dl.kv dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .ctl { display: grid; gap: 10px; margin: 8px 0 12px; }
+  .ctl label { font-size: 0.9rem; }
+  .ctl select, .ctl input[type="number"] { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--edge); background: var(--bg); color: var(--ink); width: 100%; max-width: 16rem; display: block; margin-top: 2px; }
+  .ctl .check { display: flex; gap: 8px; align-items: center; }
+  .ctl .check input { width: 18px; height: 18px; accent-color: var(--signal); }
+  pre.dump { font: 0.8rem/1.45 var(--mono); background: var(--surface); border-radius: 8px; padding: 8px 10px; margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .btn2 { font: inherit; font-size: 0.85rem; min-height: 44px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--edge); background: transparent; color: var(--ink); cursor: pointer; }
+  .colophon { margin: 6px 0 0; font-size: 0.8rem; color: var(--ink-2); text-align: center; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .cell { transition: stroke .12s ease; }
+    .control, .chip { transition: background-color .2s ease, border-color .2s ease, color .2s ease; }
+  }
+</style>
+</head>
+<body>
+<main class="app">
+  <header>
+    <h1 class="brand">WWVB</h1>
+    <fieldset class="seg" id="theme">
+      <legend>Theme</legend>
+      <input type="radio" name="theme" id="th-light" value="light"><label for="th-light">Light</label>
+      <input type="radio" name="theme" id="th-dark" value="dark"><label for="th-dark">Dark</label>
+      <input type="radio" name="theme" id="th-system" value="system"><label for="th-system">Auto</label>
+    </fieldset>
+  </header>
+
+  <section class="readout" aria-label="Current time">
+    <div class="label">UTC · sent to the watch</div>
+    <div class="utc" id="utc" aria-live="off">--:--:--</div>
+    <div class="local">Local <span id="local">--:--:--</span> <span id="tzabbr"></span> · <span id="ldate"></span></div>
+  </section>
+
+  <div class="spacer top"></div>
+  <div class="dial">
+    <svg class="ring cells idle" id="cells" viewBox="0 0 330 330" role="img" aria-label="This minute's WWVB time code"></svg>
+    <button type="button" class="control" id="go" aria-pressed="false">Start</button>
+    <span class="elapsed" id="elapsed" aria-hidden="true"></span>
+  </div>
+  <p class="caption">this minute's time code</p>
+
+  <p class="statusline" id="statusline"><span class="dot" aria-hidden="true"></span><span><span id="status" role="status" aria-live="polite">Ready</span><span id="status-n"></span></span></p>
+  <button type="button" class="chip" id="chip" data-level="none" aria-describedby="chip-help">Checking the time…</button>
+  <span id="chip-help" class="sr-only">Time synchronisation status. Activate to sync again.</span>
+  <p class="detail" id="status-detail"></p>
+  <div class="note" id="errnote" hidden></div>
+
+  <div class="spacer"></div>
+
+  <p class="setup" id="checklist">US home city · volume max · Bluetooth off</p>
+  <nav class="links" aria-label="More">
+    <a href="#howto" data-open="howto">How it works</a>
+    <a href="#diag" data-open="diag" class="quiet">Diagnostics</a>
+  </nav>
+</main>
+
+<div class="more">
+  <details class="card" id="howto" open>
+    <summary>How to sync your watch</summary>
+    <ol class="steps">
+      <li>Set the watch's <strong>home city to a US city</strong> (New York, Chicago, Denver, Los Angeles…). Citizen and Casio watches only listen for WWVB when the home city is in the US. The watch adds its own time-zone offset; this page sends true UTC.</li>
+      <li>Use the phone's <strong>built-in speaker</strong>. Disconnect Bluetooth and headphones; they will not carry the signal.</li>
+      <li>Turn the phone's <strong>volume to maximum</strong>, press <strong>Start</strong>, and keep this screen open.</li>
+      <li>Put the watch <strong>right beside the speaker</strong>, a few cm away with the speaker facing it (on an iPhone, the bottom edge). On a desk is fine; touching works too. Keep both still and away from chargers.</li>
+      <li>Start a <strong>manual receive</strong> on the watch (see its manual), then wait <strong>3–10 minutes</strong>. The watch needs several complete one-minute frames. If nothing happens, rotate the watch slowly and try again.</li>
+    </ol>
+    <p class="safety">You may not hear the tone, but it plays at full volume. Keep the phone away from ears and from pets.</p>
+    <p class="small">iPhone: silent mode is fine on iOS 16.4 and later.</p>
+  </details>
+
+  <details class="card" id="diag">
+    <summary>Diagnostics</summary>
+    <dl class="kv">
+      <dt>Sample rate</dt><dd id="d-sr">—</dd>
+      <dt>Output latency</dt><dd id="d-lat">—</dd>
+      <dt>Clock mapping</dt><dd id="d-map">—</dd>
+      <dt>Carrier</dt><dd id="d-car">—</dd>
+      <dt>Keying</dt><dd id="d-key">—</dd>
+      <dt>Quantization</dt><dd id="d-q">—</dd>
+      <dt>Audio state</dt><dd id="d-state">—</dd>
+      <dt>Wake lock</dt><dd id="d-wake">—</dd>
+      <dt>Last re-anchor</dt><dd id="d-anchor">—</dd>
+      <dt>Missed seconds</dt><dd id="d-missed">0</dd>
+      <dt>Time source</dt><dd id="d-src">—</dd>
+      <dt>Offset vs device</dt><dd id="d-off">—</dd>
+      <dt>Last verified</dt><dd id="d-ver">—</dd>
+      <dt>Time zone</dt><dd id="d-tz">—</dd>
+      <dt>UTC date</dt><dd id="d-date">—</dd>
+    </dl>
+    <div class="ctl">
+      <label>Keying depth
+        <select id="c-key">
+          <option value="db17">−17 dB (like the real station)</option>
+          <option value="off">Full off (on-off keying)</option>
+        </select>
+      </label>
+      <label>Quantization levels
+        <input type="number" id="c-q" min="0" max="1000000" step="1" inputmode="numeric" placeholder="auto (sample rate ÷ 3)">
+      </label>
+      <span class="small" id="c-q-help">Blank = sample rate ÷ 3 (as the timestation emulator does). 0 = off.</span>
+      <label class="check"><input type="checkbox" id="c-aud"> 1 kHz audible debug carrier</label>
+      <span class="small">Changes apply from the next minute while transmitting.</span>
+      <div><button type="button" class="btn2" id="c-sync">Sync time again</button></div>
+    </div>
+    <div class="small">60-bit frame (groups of ten, M = marker)</div>
+    <pre class="dump" id="dump"></pre>
+  </details>
+  <p class="colophon">Sends the NIST WWVB legacy AM time code as a 20 kHz tone whose third harmonic is 60 kHz.</p>
+</div>
+
+<script id="wwvb-core">
+/* Pure WWVB core: no DOM, no AudioContext. Tests extract and evaluate this block in Node.
+   decodeFrame, demodulate and classifyWidth are not used by the app; they exist for those tests. */
+(function (g) {
+  'use strict';
+  var DAY = 86400000;
+  var LOW_17DB = 0.14125375;               // -17 dB amplitude, as timestation's xmit_low
+  var MARKERS = [0, 9, 19, 29, 39, 49, 59];
+  var MARK = 2;                            // bits[] value used for a marker
+  var WIDTHS = [0.2, 0.5, 0.8];            // low duration for 0, 1, marker
+  var CARRIER_HZ = 20000;                  // 60 kHz / 3
+  var AUDIBLE_HZ = 1000;
+
+  // Day number (days since 1970-01-01 UTC) of the n-th Sunday of a month.
+  function nthSunday(year, month, n) {
+    var first = Date.UTC(year, month, 1);
+    var dow = new Date(first).getUTCDay();
+    var firstSun = 1 + ((7 - dow) % 7);
+    return Date.UTC(year, month, firstSun + 7 * (n - 1)) / DAY;
+  }
+  // US federal rule (since 2007): 2nd Sunday of March to 1st Sunday of November.
+  function usDstRange(year) {
+    return { start: nthSunday(year, 2, 2), end: nthSunday(year, 10, 1) };
+  }
+  // Bit 57: DST in effect at 24:00 UTC of the current UTC date (start <= D < end).
+  // Bit 58: DST in effect at 00:00 UTC of the current UTC date (start < D <= end).
+  function dstBits(utcMs) {
+    var D = Math.floor(utcMs / DAY);
+    var r = usDstRange(new Date(D * DAY).getUTCFullYear());
+    return {
+      b57: (r.start <= D && D < r.end) ? 1 : 0,
+      b58: (r.start < D && D <= r.end) ? 1 : 0
+    };
+  }
+  function isLeapYear(y) { return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0; }
+  function dayOfYear(utcMs) {
+    var d = new Date(utcMs), y = d.getUTCFullYear();
+    return (Date.UTC(y, d.getUTCMonth(), d.getUTCDate()) - Date.UTC(y, 0, 1)) / DAY + 1;
+  }
+  function put(bits, value, positions, weights) {
+    for (var i = 0; i < positions.length; i++) {
+      if (value >= weights[i]) { bits[positions[i]] = 1; value -= weights[i]; }
+    }
+  }
+
+  // Encode the frame for the UTC minute that starts at floor(utcMs to the minute).
+  // bits: 0 / 1 for data, 2 for a marker. widths: low duration in seconds.
+  function encodeMinute(utcMs, opts) {
+    opts = opts || {};
+    var m0 = Math.floor(utcMs / 60000) * 60000;
+    var d = new Date(m0);
+    var minute = d.getUTCMinutes(), hour = d.getUTCHours(), year = d.getUTCFullYear();
+    var doy = dayOfYear(m0);
+    var dut1 = opts.dut1 || 0;                       // tenths of a second, -9..9
+    var lsw = opts.lsw ? 1 : 0;
+    var bits = [];
+    for (var i = 0; i < 60; i++) bits.push(0);
+    MARKERS.forEach(function (s) { bits[s] = MARK; });
+    put(bits, Math.floor(minute / 10) * 10, [1, 2, 3], [40, 20, 10]);
+    put(bits, minute % 10, [5, 6, 7, 8], [8, 4, 2, 1]);
+    put(bits, Math.floor(hour / 10) * 10, [12, 13], [20, 10]);
+    put(bits, hour % 10, [15, 16, 17, 18], [8, 4, 2, 1]);
+    put(bits, Math.floor(doy / 100) * 100, [22, 23], [200, 100]);
+    put(bits, Math.floor(doy / 10) % 10 * 10, [25, 26, 27, 28], [80, 40, 20, 10]);
+    put(bits, doy % 10, [30, 31, 32, 33], [8, 4, 2, 1]);
+    if (dut1 >= 0) { bits[36] = 1; bits[37] = 0; bits[38] = 1; } else { bits[36] = 0; bits[37] = 1; bits[38] = 0; }
+    put(bits, Math.min(9, Math.abs(Math.round(dut1))), [40, 41, 42, 43], [8, 4, 2, 1]);
+    var yy = year % 100;
+    put(bits, Math.floor(yy / 10) * 10, [45, 46, 47, 48], [80, 40, 20, 10]);
+    put(bits, yy % 10, [50, 51, 52, 53], [8, 4, 2, 1]);
+    bits[55] = isLeapYear(year) ? 1 : 0;
+    bits[56] = lsw;
+    var dst = dstBits(m0);
+    bits[57] = dst.b57;
+    bits[58] = dst.b58;
+    var widths = bits.map(function (b) { return WIDTHS[b]; });
+    var symbols = bits.map(function (b) { return b === MARK ? 'M' : String(b); }).join('');
+    return {
+      utcMinuteMs: m0, bits: bits, widths: widths, symbols: symbols,
+      fields: { minute: minute, hour: hour, doy: doy, year: year, yy: yy, dut1: dut1,
+                lyi: bits[55], lsw: lsw, dst57: dst.b57, dst58: dst.b58 }
+    };
+  }
+
+  // "M00000101M 000100111M ..." as in research/frame.md §7.
+  function formatSymbols(symbols) {
+    var out = [];
+    for (var i = 0; i < 60; i += 10) out.push(symbols.slice(i, i + 10));
+    return out.join(' ');
+  }
+
+  // Decode a 60-element bits array (0/1/2) or a 60-char symbol string back to fields.
+  function decodeFrame(bits) {
+    if (typeof bits === 'string') bits = bits.replace(/\s+/g, '').split('').map(function (c) { return c === 'M' ? MARK : Number(c); });
+    var v = function (pos, w) { var s = 0; for (var i = 0; i < pos.length; i++) if (bits[pos[i]] === 1) s += w[i]; return s; };
+    var markersOk = MARKERS.every(function (s) { return bits[s] === MARK; }) &&
+      bits.every(function (b, i) { return MARKERS.indexOf(i) >= 0 || b === 0 || b === 1; });
+    var sign = bits[36] === 1 && bits[37] === 0 && bits[38] === 1 ? 1 : (bits[36] === 0 && bits[37] === 1 && bits[38] === 0 ? -1 : 0);
+    return {
+      valid: markersOk && bits.length === 60,
+      minute: v([1, 2, 3, 5, 6, 7, 8], [40, 20, 10, 8, 4, 2, 1]),
+      hour: v([12, 13, 15, 16, 17, 18], [20, 10, 8, 4, 2, 1]),
+      doy: v([22, 23, 25, 26, 27, 28, 30, 31, 32, 33], [200, 100, 80, 40, 20, 10, 8, 4, 2, 1]),
+      yy: v([45, 46, 47, 48, 50, 51, 52, 53], [80, 40, 20, 10, 8, 4, 2, 1]),
+      dut1: sign * v([40, 41, 42, 43], [8, 4, 2, 1]),
+      dut1Sign: sign,
+      lyi: bits[55], lsw: bits[56], dst57: bits[57], dst58: bits[58]
+    };
+  }
+
+  function defaultQuantScale(sampleRate) { return Math.floor(sampleRate / 3); }
+
+  // Render one second of keyed carrier: low (reduced) for lowSec, then full amplitude.
+  // lowSec = 0 renders unkeyed full carrier. Phase restarts at 0 each second, which is
+  // exactly continuous because the carrier has a whole number of cycles per second.
+  // opts: freq (20000), lowGain (0.14125375; 0 = full off), quantScale (default sr/3; 0 = off),
+  //       amplitude (0.999), rampSec (0.0015 raised-cosine edges).
+  function renderSecond(lowSec, sampleRate, opts, out, offset) {
+    opts = opts || {};
+    var sr = Math.round(sampleRate);
+    var f = Math.round(opts.freq == null ? CARRIER_HZ : opts.freq);
+    var low = opts.lowGain == null ? LOW_17DB : opts.lowGain;
+    var q = opts.quantScale == null ? defaultQuantScale(sr) : Math.max(0, Math.floor(opts.quantScale));
+    var amp = opts.amplitude == null ? 0.999 : opts.amplitude;
+    var rampSec = opts.rampSec == null ? 0.0015 : opts.rampSec;
+    out = out || new Float32Array(sr);
+    offset = offset || 0;
+    var lowN = Math.round(lowSec * sr);
+    var ramp = lowN > 0 ? Math.max(1, Math.round(rampSec * sr)) : 0;
+    var TWO_PI = 2 * Math.PI;
+    for (var i = 0; i < sr; i++) {
+      var gn;
+      if (lowN === 0) gn = 1;
+      else if (i < ramp) gn = 1 - (1 - low) * 0.5 * (1 - Math.cos(Math.PI * i / ramp));      // fall at the second's start
+      else if (i < lowN) gn = low;
+      else if (i < lowN + ramp) gn = low + (1 - low) * 0.5 * (1 - Math.cos(Math.PI * (i - lowN) / ramp));
+      else gn = 1;
+      var p = (f * i) % sr;                         // exact integer phase
+      var s = Math.sin(TWO_PI * p / sr) * amp * gn;
+      if (q > 0) s = Math.trunc(s * q) / q;         // timestation-style post-gain quantization
+      out[offset + i] = s;
+    }
+    return out;
+  }
+
+  // Render the full 60 s of the frame for the minute containing utcMs.
+  function renderMinuteSamples(utcMs, sampleRate, opts) {
+    var sr = Math.round(sampleRate);
+    var frame = encodeMinute(utcMs, opts);
+    var out = new Float32Array(sr * 60);
+    var cache = {};
+    for (var s = 0; s < 60; s++) {
+      var w = frame.widths[s];
+      if (!cache[w]) cache[w] = renderSecond(w, sr, opts);
+      out.set(cache[w], s * sr);
+    }
+    return out;
+  }
+
+  // Envelope demodulator for tests: per second, the low duration in seconds plus levels.
+  function demodulate(samples, sampleRate) {
+    var sr = Math.round(sampleRate);
+    var win = Math.max(8, Math.round(sr / 1000));
+    var nSec = Math.floor(samples.length / sr);
+    var res = [];
+    for (var k = 0; k < nSec; k++) {
+      var base = k * sr, rms = [], hi = 0;
+      for (var w = 0; w + win <= sr; w += win) {
+        var acc = 0;
+        for (var j = 0; j < win; j++) { var x = samples[base + w + j]; acc += x * x; }
+        var r = Math.sqrt(acc / win);
+        rms.push(r); if (r > hi) hi = r;
+      }
+      var thr = hi * 0.5, edge = rms.length;
+      for (var t = 3; t < rms.length; t++) if (rms[t] > thr) { edge = t; break; }
+      var lowLvl = 0, n = 0;
+      for (var u = 5; u < edge - 3; u++) { lowLvl += rms[u]; n++; }
+      res.push({ lowSec: edge * win / sr, lowRms: n ? lowLvl / n : 0, highRms: hi });
+    }
+    return res;
+  }
+  function classifyWidth(sec) { return sec < 0.35 ? 0 : (sec < 0.65 ? 1 : MARK); }
+
+  g.WWVB_CORE = {
+    LOW_17DB: LOW_17DB, MARKERS: MARKERS, MARK: MARK, WIDTHS: WIDTHS, CARRIER_HZ: CARRIER_HZ, AUDIBLE_HZ: AUDIBLE_HZ,
+    usDstRange: usDstRange, dstBits: dstBits, isLeapYear: isLeapYear, dayOfYear: dayOfYear,
+    encodeMinute: encodeMinute, decodeFrame: decodeFrame, formatSymbols: formatSymbols,
+    defaultQuantScale: defaultQuantScale, renderSecond: renderSecond, renderMinuteSamples: renderMinuteSamples,
+    demodulate: demodulate, classifyWidth: classifyWidth
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+
+<script>
+(function () {
+  'use strict';
+  var C = window.WWVB_CORE;
+  var $ = function (id) { return document.getElementById(id); };
+  var params = new URLSearchParams(location.search);
+  var SR_OVERRIDE = Number(params.get('sr')) || null;
+  var MIN_SR = Math.ceil(2 * C.CARRIER_HZ * 1.05);   // 42 000 Hz: Nyquist for 20 kHz plus a 5 % margin
+  var LS = {
+    get: function (k, d) { try { var v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  };
+  var mono = function () { return performance.timeOrigin + performance.now(); };
+  var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, Math.max(0, ms)); }); };
+  var rand = function () { return Math.random().toString(36).slice(2); };
+  var pad = function (n, w) { n = String(n); while (n.length < (w || 2)) n = '0' + n; return n; };
+  var fmtMs = function (ms) { return (ms >= 0 ? '+' : '−') + Math.abs(Math.round(ms)) + ' ms'; };
+  function ago(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 90) return s + ' s ago';
+    var m = Math.round(s / 60); if (m < 90) return m + ' min ago';
+    var h = Math.round(m / 60); if (h < 48) return h + ' h ago';
+    return Math.round(h / 24) + ' days ago';
+  }
+
+  /* ---------------- Settings ---------------- */
+  var settings = { keying: 'db17', quant: null, audible: false };
+  function templateOpts(sr) {
+    return {
+      freq: settings.audible ? C.AUDIBLE_HZ : C.CARRIER_HZ,
+      lowGain: settings.keying === 'off' ? 0 : C.LOW_17DB,
+      quantScale: settings.quant == null ? C.defaultQuantScale(sr) : settings.quant
+    };
+  }
+
+  /* ---------------- Time sync ---------------- */
+  // Working clock: corrected UTC = mono() + TS.offset (mono = timeOrigin + performance.now()).
+  var TS = {
+    source: 'device', offset: Date.now() - mono(), uncertaintyMs: null, rttMs: null, samples: 0,
+    verifiedAt: null, deviceDeltaMs: null, state: 'idle', error: null, testOverride: false, lastAttempt: 0,
+    stored: LS.get('wwvb.sync', null)
+  };
+  function utcNow() { return mono() + TS.offset; }
+
+  var FETCH_TIMEOUT_MS = 3000;
+  function fetchT(url) {
+    var ac = new AbortController();
+    var t = setTimeout(function () { ac.abort(); }, FETCH_TIMEOUT_MS);
+    return fetch(url, { cache: 'no-store', signal: ac.signal })
+      .finally(function () { clearTimeout(t); });
+  }
+
+  // One lost or slow request must not throw the whole sync away: failed samples are skipped and at least
+  // NTP_MIN_OK good ones are required. Gives up early when the first two requests both fail.
+  var NTP_SAMPLES = 8, NTP_MIN_OK = 3, NTP_DEADLINE_MS = 8000;
+  var TRACE_DEADLINE_MS = 15000, TRACE_MAX_SAMPLES = 14;
+  async function ntpSample(tag) {
+    var t0 = mono();
+    var r = await fetchT('/time?' + tag + '=' + rand());
+    var t1 = mono();
+    if (!r.ok) throw new Error('/time ' + r.status);
+    var j = await r.json();
+    if (typeof j.t !== 'number' || !isFinite(j.t)) throw new Error('/time bad body');
+    return { rtt: t1 - t0, off: j.t - (t0 + t1) / 2 };
+  }
+  async function syncNtp() {
+    var best = null, ok = 0, fails = 0, lastErr = null, deadline = mono() + NTP_DEADLINE_MS;
+    try { await ntpSample('w'); } catch (e) { fails++; lastErr = e; }   // warm-up: connection reuse
+    for (var i = 0; i < NTP_SAMPLES && mono() < deadline; i++) {
+      try {
+        var s = await ntpSample('r');
+        ok++;
+        if (!best || s.rtt < best.rtt) best = s;
+      } catch (e) {
+        fails++; lastErr = e;
+        if ((ok === 0 && fails >= 2) || ok + (NTP_SAMPLES - 1 - i) < NTP_MIN_OK) throw lastErr;
+      }
+      await sleep(40 + Math.random() * 40);
+    }
+    if (ok < NTP_MIN_OK) throw lastErr || new Error('/time: too few samples');
+    return { source: 'ntp', offset: best.off, uncertaintyMs: best.rtt / 2 + 0.5, rttMs: best.rtt, samples: ok };
+  }
+
+  // Second-edge detection on the whole-second ts= of same-origin /cdn-cgi/trace.
+  async function syncTrace() {
+    var lo = -Infinity, hi = Infinity, n = 0, minRtt = Infinity;
+    var deadline = mono() + TRACE_DEADLINE_MS;
+    while (n < TRACE_MAX_SAMPLES && mono() < deadline) {
+      var t0 = mono();
+      var r = await fetchT('/cdn-cgi/trace?r=' + rand());
+      var t1 = mono();
+      if (!r.ok) throw new Error('trace ' + r.status);
+      var txt = await r.text();
+      var m = /^ts=(\d+(?:\.\d+)?)\s*$/m.exec(txt);
+      if (!m) throw new Error('trace: no ts');
+      var S = Math.round(parseFloat(m[1]) * 1000);
+      var rtt = t1 - t0; if (rtt < minRtt) minRtt = rtt;
+      if (S % 1000 !== 0) {   // ms precision came back: use it directly
+        return { source: 'trace', offset: S - (t0 + t1) / 2, uncertaintyMs: rtt / 2 + 0.5, rttMs: rtt, samples: n + 1 };
+      }
+      var nlo = Math.max(lo, S - t1), nhi = Math.min(hi, S + 1000 - t0);
+      if (nlo > nhi) { lo = S - t1; hi = S + 1000 - t0; } else { lo = nlo; hi = nhi; }
+      n++;
+      if (n >= 3 && hi - lo <= minRtt + 10) break;
+      var est = (lo + hi) / 2;
+      var B = Math.ceil((mono() + est) / 1000) * 1000;      // next server second (server time)
+      var sendAt = B - est - minRtt / 2;                     // aim arrival at the boundary
+      while (sendAt < mono() + 5) sendAt += 1000;
+      await sleep(sendAt - mono());
+    }
+    if (!isFinite(lo) || !isFinite(hi)) throw new Error('trace: no samples');
+    return { source: 'trace', offset: (lo + hi) / 2, uncertaintyMs: (hi - lo) / 2, rttMs: minRtt, samples: n };
+  }
+
+  var syncing = null;
+  function syncTime() {
+    if (syncing) return syncing;
+    TS.lastAttempt = Date.now();
+    TS.state = 'syncing'; TS.error = null; renderChip();
+    syncing = (async function () {
+      var res = null, errs = [];
+      if (navigator.onLine !== false) {
+        try { res = await syncNtp(); } catch (e) { errs.push(String(e.message || e)); }
+        if (!res) { try { res = await syncTrace(); } catch (e) { errs.push(String(e.message || e)); } }
+      } else errs.push('offline');
+      if (TS.testOverride) { TS.state = 'ok'; return; }
+      if (res) {
+        TS.source = res.source; TS.offset = res.offset; TS.uncertaintyMs = res.uncertaintyMs;
+        TS.rttMs = res.rttMs; TS.samples = res.samples; TS.verifiedAt = Date.now();
+        TS.deviceDeltaMs = (mono() + res.offset) - Date.now();
+        TS.state = 'ok';
+        TS.stored = { source: res.source, deviceDeltaMs: TS.deviceDeltaMs, uncertaintyMs: res.uncertaintyMs, at: TS.verifiedAt };
+        LS.set('wwvb.sync', TS.stored);
+      } else if ((TS.source === 'ntp' || TS.source === 'trace') && TS.verifiedAt) {
+        // A re-check failed (e.g. coverage dropped). The offset measured earlier in this page is
+        // against the monotonic clock, so it stays valid; keep it rather than stepping the time
+        // base mid-transmission.
+        TS.state = 'stale'; TS.error = errs.join('; ');
+      } else {
+        // Device clock. Do not apply the stale stored offset from an earlier visit; only report it.
+        TS.source = 'device'; TS.offset = Date.now() - mono(); TS.uncertaintyMs = null; TS.rttMs = null;
+        TS.samples = 0; TS.state = 'failed'; TS.error = errs.join('; ');
+      }
+    })().finally(function () { syncing = null; renderChip(); });
+    return syncing;
+  }
+
+  function chipInfo() {
+    if (TS.source === 'test') return { level: 'warn', text: 'Test clock offset ' + fmtMs(TS.deviceDeltaMs || 0) };
+    if (TS.state === 'syncing' && TS.source === 'device' && !TS.verifiedAt) return { level: 'none', text: 'Checking the time…' };
+    if (TS.source === 'ntp' || TS.source === 'trace') {
+      var u = Math.round(TS.uncertaintyMs);
+      var how = TS.source === 'ntp' ? 'NTP via Cloudflare' : 'Cloudflare edge';
+      if (TS.state === 'stale') return { level: 'warn', text: 'Synced ±' + u + ' ms · checked ' + ago(Date.now() - TS.verifiedAt) };
+      return { level: u <= 50 ? 'ok' : 'warn', text: 'Synced ±' + u + ' ms · ' + how };
+    }
+    var st = TS.stored;
+    if (st && st.at) return { level: 'warn', text: 'Device clock · verified ' + ago(Date.now() - st.at) + ' (was ' + fmtMs(st.deviceDeltaMs) + ')' };
+    return { level: 'bad', text: 'Device clock · not verified' };
+  }
+  function renderChip() {
+    var c = chipInfo(), el = $('chip');
+    if (el.textContent !== c.text) el.textContent = c.text;
+    el.dataset.level = c.level;
+  }
+
+  /* ---------------- Audio engine ---------------- */
+  var E = {
+    ctx: null, out: null, analyser: null, templates: null, tOpts: null, nodes: new Set(),
+    running: false, phase: 'idle', lead: null, chainEndF: null, nextMinute: null, firstFrameUtc: null,
+    minutes: [], missedTotal: 0, lastCT: 0, lastCTat: 0, interrupted: false, tick: null,
+    wake: null, wakeState: 'not requested', silentEl: null, map: null, pendingRebuild: false, fadeEndT: 0,
+    error: null, anchor: null, driftStrikes: 0, driftErrMs: 0, reanchors: 0
+  };
+  var DRIFT_LIMIT_S = 0.02;   // research/audio.md §3: correct timing errors over ~20 ms
+  var GUARD_S = 0.03;         // nothing is scheduled closer to currentTime than this
+  var LOOKAHEAD_S = 30;       // schedule the next minute once the queued chain ends within this
+  var INTERRUPT_MS = 1500;    // audio clock stopped this long = interrupted (needs Restart)
+  var TICK_MS = 250;          // scheduler tick
+  var RESYNC_MS = 600000;     // quiet time resync while running (DESIGN §8: every 10 min)
+  var MINUTES_KEPT = 6;       // per-minute records kept for Diagnostics and tests
+
+  function clockMap() {
+    var ctx = E.ctx, pn = performance.now();
+    if (ctx.getOutputTimestamp) {
+      var ts = ctx.getOutputTimestamp();
+      if (ts && ts.contextTime > 0 && ts.performanceTime > 0 &&
+          Math.abs(ctx.currentTime - ts.contextTime) < 0.5 && Math.abs(pn - ts.performanceTime) < 1000) {
+        // contextTime is the frame being output now, so it already includes output latency.
+        return { ctxTime: ts.contextTime, perfTime: ts.performanceTime, latency: 0, path: 'getOutputTimestamp' };
+      }
+    }
+    var ol = typeof ctx.outputLatency === 'number' && ctx.outputLatency > 0 ? ctx.outputLatency : 0;
+    var lat = ol || ctx.baseLatency || 0;
+    return { ctxTime: ctx.currentTime, perfTime: pn, latency: lat,
+             path: ol ? 'currentTime + outputLatency' : 'currentTime + baseLatency' };
+  }
+  // Audio-clock time at which corrected-UTC instant U (ms) should be heard.
+  function audioTimeForUtc(U) {
+    var m = clockMap(); E.map = m;
+    var utcAt = performance.timeOrigin + m.perfTime + TS.offset;
+    return m.ctxTime + (U - utcAt) / 1000 - m.latency;
+  }
+
+  // Carrier phase grid (frames). Every template starts at phase 0 and holds whole cycles, so any
+  // buffer started on a multiple of gridFrames(sr) continues the same sine exactly. A seam off this
+  // grid (lead-in -> first frame, or a per-minute re-anchor) would jump the 20 kHz phase (a click).
+  // 12 frames at 48 kHz, 441 at 44.1 kHz for 20 kHz; lcm with the 1 kHz debug tone's grid so a
+  // mid-run switch stays on it too.
+  function gcd(a, b) { while (b) { var t = a % b; a = b; b = t; } return a; }
+  function gridFrames(sr) {
+    var a = sr / gcd(sr, C.CARRIER_HZ), b = sr / gcd(sr, C.AUDIBLE_HZ);
+    return a / gcd(a, b) * b;
+  }
+  function onGrid(frames, sr) { var P = gridFrames(sr); return Math.round(frames / P) * P; }
+
+  function buildTemplates() {
+    var ctx = E.ctx, sr = ctx.sampleRate, o = templateOpts(sr);
+    var mk = function (low) {
+      var b = ctx.createBuffer(1, sr, sr);
+      b.copyToChannel(C.renderSecond(low, sr, o), 0);
+      return b;
+    };
+    E.templates = { 0: mk(0.2), 1: mk(0.5), 2: mk(0.8), carrier: mk(0) };
+    E.tOpts = o;
+  }
+  function makeSrc(buf, loop, startF, endF) {
+    var s = E.ctx.createBufferSource();
+    s.buffer = buf; s.loop = !!loop; s.connect(E.out);
+    s._startF = startF; s._endF = endF;
+    E.nodes.add(s);
+    s.onended = function () { E.nodes.delete(s); try { s.disconnect(); } catch (e) {} };
+    return s;
+  }
+
+  // Stop every queued node at frame F (or at its own start, if that is later), so nothing plays from F on.
+  function cutFrom(F) {
+    var sr = E.ctx.sampleRate;
+    E.nodes.forEach(function (n) {
+      if (n === E.lead) return;
+      if (n._endF == null || n._endF > F) { var at = Math.max(F, n._startF || 0); n.stop(at / sr); n._endF = at; }
+    });
+  }
+  // First frame that can still be scheduled safely, snapped to a sample (sub-sample starts make Chrome
+  // interpolate the 20 kHz tone).
+  function guardFrame() { return Math.ceil((E.ctx.currentTime + GUARD_S) * E.ctx.sampleRate); }
+
+  // Schedule the frame for UTC minute M on the audio clock. If M is already wholly in the past (the clock
+  // jumped ahead by more than the scheduling lookahead), skip to the minute that contains now, so the
+  // minutes in between are not scheduled one tick at a time with silence in the meantime.
+  // inPlace: a mid-minute re-anchor; seconds already sent are not counted as missed.
+  // fromSec: key only seconds fromSec..59 of this minute (the first minute after Start joins mid-minute,
+  // as a watch does when it starts listening to the real station). Earlier seconds are left to the lead-in
+  // carrier and are not counted as missed.
+  function scheduleMinute(M, guardF, inPlace, fromSec) {
+    var ctx = E.ctx, sr = ctx.sampleRate;
+    if (E.pendingRebuild) { buildTemplates(); E.pendingRebuild = false; }
+    if (guardF == null) guardF = guardFrame();
+    // Rounded to the phase grid: at most half a grid step of timing (0.5 ms at 48 kHz, 5 ms at 44.1 kHz).
+    var startF = onGrid(audioTimeForUtc(M) * sr, sr), skipped = 0;
+    if (fromSec) { guardF = Math.max(guardF, startF + fromSec * sr); inPlace = true; }
+    if (startF + 60 * sr <= guardF) {
+      var M2 = Math.floor(utcNow() / 60000) * 60000;
+      skipped = Math.max(0, Math.round((M2 - M) / 60000));
+      M = M2; startF = onGrid(audioTimeForUtc(M) * sr, sr);
+      while (startF + 60 * sr <= guardF) { M += 60000; skipped++; startF = onGrid(audioTimeForUtc(M) * sr, sr); }
+    }
+    E.anchor = anchorOf(E.map);
+    var frame = C.encodeMinute(M);
+    var rec = { utc: M, startF: startF, fromSec: fromSec || 0, missed: 0, correctionMs: 0, skipped: skipped, symbols: frame.symbols };
+    if (E.lead) {
+      var leadEnd = Math.max(startF, guardF);
+      E.lead.stop(leadEnd / sr); E.lead._endF = leadEnd; E.lead = null;
+    } else if (E.chainEndF != null) {
+      var d = startF - E.chainEndF;
+      rec.correctionMs = d / sr * 1000;
+      if (d > 0) {
+        // Re-anchor moved later: hold full carrier across the gap (second 59 ends high anyway).
+        var f0 = Math.max(E.chainEndF, guardF);
+        if (startF > f0) {
+          var fill = makeSrc(E.templates.carrier, true, f0, startF);
+          fill.start(f0 / sr, ((f0 - E.chainEndF) % sr) / sr); fill.stop(startF / sr);
+        }
+      } else if (d < 0) {
+        // Re-anchor moved earlier: cut whatever would overlap the new minute (never in the past, so the
+        // late-second fill below picks up exactly where the old nodes stop).
+        cutFrom(Math.max(startF, guardF));
+      }
+    }
+    for (var s = 0; s < 60; s++) {
+      var wF = startF + s * sr;
+      if (wF >= guardF) {
+        makeSrc(E.templates[frame.bits[s]], false, wF, wF + sr).start(wF / sr);
+      } else {
+        // Late: never leave silence. Fill what is left of this second with carrier, flag the minute.
+        if (!inPlace || wF + sr > guardF) rec.missed++;
+        if (wF + sr > guardF) makeSrc(E.templates.carrier, false, guardF, wF + sr).start(guardF / sr, (guardF - wF) / sr);
+      }
+    }
+    E.missedTotal += rec.missed;
+    E.chainEndF = startF + 60 * sr;
+    E.minutes = E.minutes.filter(function (r) { return r.utc < M; });   // a re-anchor replaces later minutes
+    E.minutes.push(rec); if (E.minutes.length > MINUTES_KEPT) E.minutes.shift();
+    E.nextMinute = M + 60000;
+    return rec;
+  }
+
+  // Audio clock vs performance clock, as of a clock mapping. Independent of TS.offset, so a time
+  // resync never looks like an audio-clock problem.
+  function anchorOf(m) { return m ? { base: m.ctxTime - m.latency - m.perfTime / 1000, path: m.path } : null; }
+
+  // Re-anchor in the middle of a minute: cut everything queued from the guard frame on and reschedule the
+  // minute that contains now (its remaining seconds) from a fresh clock mapping. No silence: the late fill
+  // starts on the same frame the old nodes stop.
+  function reanchorNow(reason) {
+    var guardF = guardFrame(), sr = E.ctx.sampleRate;
+    cutFrom(guardF);
+    E.chainEndF = null;
+    var M = Math.floor(utcNow() / 60000) * 60000, fromSec = 0;
+    if (E.firstFrameUtc != null && utcNow() < E.firstFrameUtc) {
+      // Still before the first keyed second: go back to unkeyed carrier until it (scheduleMinute stops it there).
+      M = Math.floor(E.firstFrameUtc / 60000) * 60000; fromSec = (E.firstFrameUtc - M) / 1000;
+      E.lead = makeSrc(E.templates.carrier, true, guardF, null);
+      E.lead.start(guardF / sr, (guardF % sr) / sr);
+    }
+    var rec = scheduleMinute(M, guardF, true, fromSec);
+    rec.reanchor = reason; E.reanchors++;
+    return rec;
+  }
+
+  // Unkeyed full carrier for a short settle, then keying from the next whole UTC second with the current
+  // minute's frame (seconds k..59), exactly what a watch hears when it starts listening to the real
+  // station mid-minute; full frames follow.
+  var LEADIN_START_S = 0.05;   // lead-in starts this far ahead of currentTime, so it is not already past
+  var SETTLE_MS = 500;         // let output latency settle before mapping the clock (timestation waits ~465 ms)
+  var FIRST_KEY_MARGIN_MS = 200;   // first keyed second at least this far ahead of now (scheduling headroom)
+  var FADE_MARGIN_S = 0.05;    // the first keyed low starts at least this long after the fade-in ends
+  function beginChain() {
+    E.phase = 'leadin'; E.chainEndF = null; E.firstFrameUtc = null; E.nextMinute = null; E.anchor = null; E.driftStrikes = 0;
+    // Start on the phase grid (a little ahead, so the start is not already in the past).
+    var sr = E.ctx.sampleRate, P = gridFrames(sr);
+    var leadF = Math.ceil((E.ctx.currentTime + LEADIN_START_S) * sr / P) * P;
+    E.lead = makeSrc(E.templates.carrier, true, leadF, null);
+    E.lead.start(leadF / sr);
+    setTimeout(function () {
+      if (!E.running || !E.lead) return;
+      var T1 = Math.ceil((utcNow() + FIRST_KEY_MARGIN_MS) / 1000) * 1000;
+      // The fade-in must be complete before the first keyed low (a low during the ramp would be shallower),
+      // and the second must still be ahead of the scheduling guard on the audio clock (high output latency).
+      while (audioTimeForUtc(T1) < Math.max(E.fadeEndT + FADE_MARGIN_S, E.ctx.currentTime + GUARD_S + 0.02)) T1 += 1000;
+      var M = Math.floor(T1 / 60000) * 60000;
+      scheduleMinute(M, null, false, (T1 - M) / 1000);
+      E.firstFrameUtc = T1; E.phase = 'armed';
+    }, SETTLE_MS);
+  }
+
+  var FADE_S = 0.3;   // start/stop fade, seconds
+
+  function stopAllNodes() {
+    E.nodes.forEach(function (n) { try { n.stop(); } catch (e) {} try { n.disconnect(); } catch (e) {} });
+    E.nodes.clear(); E.lead = null;
+  }
+
+  function tick() {
+    if (!E.running || !E.ctx) return;
+    var ctx = E.ctx, ct = ctx.currentTime, pn = performance.now();
+    var advanced = ct !== E.lastCT && ctx.state === 'running';
+    if (advanced) {
+      E.lastCT = ct; E.lastCTat = pn;
+      if (E.interrupted) {         // came back: the old schedule is meaningless, start over
+        E.interrupted = false; stopAllNodes(); beginChain();
+        return;
+      }
+    } else if (pn - E.lastCTat > INTERRUPT_MS && !E.interrupted) {
+      E.interrupted = true;
+      ctx.resume().catch(function () {});
+    }
+    // A stall shorter than the 1.5 s interruption limit (an underrun, a brief OS interruption) shifts every
+    // queued buffer late by the stall. Detect it as a change in the audio-clock/performance-clock relation
+    // since the last anchor; confirm on consecutive ticks so mapping jitter does not trigger it. Only on
+    // the getOutputTimestamp path (currentTime alone steps in buffer-sized chunks, too coarse for 20 ms)
+    // and only while the audio clock is moving (mid-stall the relation is meaningless).
+    if (advanced && !E.interrupted && E.phase === 'armed' && E.anchor && E.anchor.path === 'getOutputTimestamp') {
+      var a = anchorOf(clockMap());
+      if (a.path === E.anchor.path && Math.abs(a.base - E.anchor.base) > DRIFT_LIMIT_S) {
+        E.driftErrMs = (a.base - E.anchor.base) * 1000;
+        if (++E.driftStrikes >= 2) { E.driftStrikes = 0; reanchorNow('audio clock moved ' + E.driftErrMs.toFixed(0) + ' ms'); }
+      } else E.driftStrikes = 0;
+    }
+    // Not while a stall is being confirmed: a fresh anchor would mask it.
+    if (!E.interrupted && E.phase === 'armed' && !E.driftStrikes && E.chainEndF != null && E.chainEndF / ctx.sampleRate - ct < LOOKAHEAD_S) {
+      scheduleMinute(E.nextMinute);
+    }
+    if (Date.now() - (TS.verifiedAt || 0) > RESYNC_MS && navigator.onLine !== false && !TS.testOverride &&
+        Date.now() - TS.lastAttempt > RESYNC_MS) {
+      syncTime();   // quiet resync every 10 min; applied at the next re-anchor
+    }
+  }
+
+  function iosUnmute() {
+    if (navigator.audioSession) return;
+    var isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (!isIOS) return;
+    if (!E.silentEl) {
+      var n = 2000, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+      var w = function (o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+      w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 8000, true); v.setUint32(28, 16000, true);
+      v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+      E.silentEl = new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
+      E.silentEl.loop = true; E.silentEl.setAttribute('playsinline', '');
+    }
+    E.silentEl.play().catch(function () {});
+  }
+
+  async function acquireWakeLock() {
+    if (!('wakeLock' in navigator)) { E.wakeState = 'unsupported'; return; }
+    try {
+      E.wake = await navigator.wakeLock.request('screen');
+      E.wakeState = 'held';
+      E.wake.addEventListener('release', function () { E.wakeState = 'released'; });
+    } catch (e) { E.wakeState = 'denied (' + (e.name || e) + ')'; }
+  }
+
+  // Must be called synchronously from the click handler.
+  function start() {
+    if (E.running) return;
+    E.error = null;
+    try {
+      if (navigator.audioSession) { try { navigator.audioSession.type = 'playback'; } catch (e) {} }
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) throw new Error('This browser has no Web Audio support.');
+      var opts = { latencyHint: 'playback' };
+      if (SR_OVERRIDE) opts.sampleRate = SR_OVERRIDE;
+      var ctx = new AC(opts);
+      E.ctx = ctx;
+      // Below ~42 kHz the 20 kHz carrier aliases to a loud audible tone (|sr - 20000| Hz) with no
+      // 60 kHz harmonic. Refuse outright: the audible-debug toggle can be switched off mid-run.
+      if (ctx.sampleRate < MIN_SR) {
+        throw new Error('the audio output runs at ' + ctx.sampleRate + ' Hz, too low for the 20 kHz carrier (needs ' +
+          MIN_SR + ' Hz or more). Disconnect Bluetooth or headphones and use the built-in speaker' +
+          (SR_OVERRIDE ? ', and remove ?sr= from the address' : '') + '.');
+      }
+      var resumed = ctx.resume();
+      iosUnmute();
+      E.out = ctx.createGain();
+      // Fade in: a 20 kHz carrier switched on at full scale kicks the speaker cone into an audible pop.
+      // The fade runs during the unkeyed lead-in; beginChain() keys nothing until it has finished.
+      E.out.gain.setValueAtTime(0, ctx.currentTime);
+      E.out.gain.linearRampToValueAtTime(1, ctx.currentTime + FADE_S);
+      E.fadeEndT = ctx.currentTime + FADE_S;
+      E.analyser = ctx.createAnalyser(); E.analyser.fftSize = 1024;
+      E.out.connect(E.analyser); E.analyser.connect(ctx.destination);
+      buildTemplates();
+      E.running = true; E.interrupted = false; E.minutes = []; E.missedTotal = 0; E.reanchors = 0; E.anchor = null; E.driftStrikes = 0;
+      E.lastCT = -1; E.lastCTat = performance.now();
+      beginChain();
+      E.tick = setInterval(tick, TICK_MS);
+      acquireWakeLock();
+      Promise.resolve(resumed).catch(function (e) { E.error = 'Audio could not start: ' + e.message; });
+    } catch (e) {
+      E.error = 'Audio could not start: ' + (e.message || e);
+      stop();
+    }
+    renderControls();
+  }
+
+  function stop() {
+    E.running = false; E.phase = 'idle';
+    if (E.tick) clearInterval(E.tick); E.tick = null;
+    var ctx = E.ctx, out = E.out; E.ctx = null; E.out = null; E.chainEndF = null;
+    // Fade out before tearing down; cutting the carrier mid-cycle pops just like switching it on.
+    // Hand the old nodes to the closing context (closing stops them) so a quick restart starts clean.
+    E.nodes = new Set(); E.lead = null;
+    if (ctx) {
+      var t = ctx.currentTime;
+      try {
+        out.gain.cancelScheduledValues(t);
+        out.gain.setValueAtTime(out.gain.value, t);
+        out.gain.linearRampToValueAtTime(0, t + FADE_S);
+      } catch (e) {}
+      setTimeout(function () { ctx.close().catch(function () {}); }, FADE_S * 1000 + 150);
+    }
+    if (E.wake) { E.wake.release().catch(function () {}); E.wake = null; }
+    E.wakeState = 'not requested';
+    if (E.silentEl) E.silentEl.pause();
+    renderControls();
+  }
+
+  /* ---------------- UI ---------------- */
+  // The ring: 60 ticks, one per second of the real frame. Marker seconds get the longer tick.
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  var RING_C = 165, RING_OUT = 160, RING_IN = 153, RING_IN_MARK = 148;
+  var cells = [];
+  (function buildRing() {
+    var host = $('cells');
+    for (var i = 0; i < 60; i++) {
+      var a = i / 60 * 2 * Math.PI, sx = Math.sin(a), cy = -Math.cos(a);
+      var l = document.createElementNS(SVGNS, 'line');
+      l.setAttribute('class', 'cell');
+      l.setAttribute('x2', (RING_C + RING_OUT * sx).toFixed(2));
+      l.setAttribute('y2', (RING_C + RING_OUT * cy).toFixed(2));
+      host.appendChild(l);
+      cells.push({ el: l, sx: sx, cy: cy });
+    }
+  })();
+  function setTickLength(c, marker) {
+    var r = marker ? RING_IN_MARK : RING_IN;
+    c.el.setAttribute('x1', (RING_C + r * c.sx).toFixed(2));
+    c.el.setAttribute('y1', (RING_C + r * c.cy).toFixed(2));
+    c.el.classList.toggle('m', marker);
+  }
+
+  function renderControls() {
+    var go = $('go');
+    setText('go', !E.running ? 'Start' : (E.interrupted ? 'Restart' : 'Stop'));
+    go.setAttribute('aria-pressed', E.running ? 'true' : 'false');
+    var en = $('errnote');
+    en.hidden = !E.error; en.textContent = E.error || '';
+  }
+
+  var tz = (Intl.DateTimeFormat().resolvedOptions().timeZone) || 'local time';
+  function localDstInfo(ms) {
+    var d = new Date(ms), y = d.getFullYear();
+    var jan = new Date(y, 0, 1).getTimezoneOffset(), jul = new Date(y, 6, 1).getTimezoneOffset();
+    var off = d.getTimezoneOffset();
+    var a = Math.abs(off), utcStr = 'UTC' + (off <= 0 ? '+' : '−') + Math.floor(a / 60) + (a % 60 ? ':' + pad(a % 60) : '');
+    if (jan === jul) return utcStr + ', no DST';
+    return (off < Math.max(jan, jul) ? 'daylight time' : 'standard time') + ' (' + utcStr + ')';
+  }
+  var tzAbbrFmt = null;
+  try { tzAbbrFmt = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }); } catch (e) {}
+  function tzAbbr(d) {
+    if (!tzAbbrFmt || !tzAbbrFmt.formatToParts) return '';
+    var p = tzAbbrFmt.formatToParts(d).filter(function (x) { return x.type === 'timeZoneName'; })[0];
+    return p ? p.value : '';
+  }
+  var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  var last = { sec: null, minute: null, slow: 0, live: null, join: null };
+  function setText(id, t) { var el = $(id); if (el.textContent !== t) el.textContent = t; }
+
+  // Keying is really on the air: not idle, not interrupted, not during the lead-in.
+  function isLive(now) {
+    return E.running && !E.interrupted && E.phase === 'armed' && E.firstFrameUtc != null && now >= E.firstFrameUtc;
+  }
+  // "4 min 12 s", deliberately not mm:ss so it does not read as the current second.
+  function fmtElapsed(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000)), m = Math.floor(s / 60);
+    return m ? m + ' min ' + (s % 60) + ' s' : s + ' s';
+  }
+
+  var HINT_IDLE = 'US home city · volume max · Bluetooth off';
+  var HINT_TX = 'Watch beside the speaker · start a manual receive · ~10 min';
+
+  // `main` goes to the polite live region and changes only when the phase changes; `count` (the minute
+  // of the session) and `detail` (join second, late flags, warnings) are not live, so screen readers are
+  // not told every minute or second.
+  function statusText(now) {
+    if (E.error && !E.running) return { main: 'Could not start audio', count: '', detail: '' };
+    if (!E.running) return { main: 'Ready', count: '', detail: '' };
+    if (E.interrupted) return { main: 'Audio was interrupted · tap Restart', count: '', detail: 'The phone paused the sound. Restarting sends a fresh signal.' };
+    var extra = settings.audible ? 'Audible 1 kHz test tone: the watch cannot sync with it on.' : '';
+    if (E.phase === 'leadin' || now < E.firstFrameUtc) return { main: 'Starting the signal…', count: '', detail: extra };
+    // N = whole minutes since keying began, 1-based, so it agrees with the elapsed time in the dial.
+    var n = Math.floor((now - E.firstFrameUtc) / 60000) + 1;
+    var firstMinute = Math.floor(E.firstFrameUtc / 60000) * 60000;
+    var joined = now < firstMinute + 60000 && E.firstFrameUtc > firstMinute
+      ? 'Joined this minute at second ' + Math.round((E.firstFrameUtc - firstMinute) / 1000) + ', as the real station would be heard.' : '';
+    var bad = E.minutes.filter(function (r) { return r.missed > 0 && r.utc <= now && now < r.utc + 60000; })[0];
+    var parts = [joined, bad ? 'This minute was disturbed (' + bad.missed + ' s late), so the watch will wait for the next one.' : '', extra];
+    return { main: 'Sending', count: ' · minute ' + n + (n <= 10 ? ' of ~10' : ''), detail: parts.filter(Boolean).join(' ') };
+  }
+
+  function renderFrame(now) {
+    var minute = Math.floor(now / 60000) * 60000;
+    // Fill only seconds really sent: idle and lead-in leave the ring neutral, and the first minute fills
+    // from the second keying joined it (the seconds before it were unkeyed carrier).
+    var live = isLive(now);
+    var sec = live ? Math.floor((now - minute) / 1000) : -1;
+    var join = live && E.firstFrameUtc > minute ? Math.round((E.firstFrameUtc - minute) / 1000) : 0;
+    if (live !== last.live) { last.live = live; $('cells').classList.toggle('idle', !live); $('statusline').dataset.live = live ? '1' : '0'; }
+    if (minute !== last.minute) {
+      last.minute = minute;
+      var f = C.encodeMinute(minute);
+      for (var i = 0; i < 60; i++) setTickLength(cells[i], f.bits[i] === C.MARK);
+      var fd = f.fields;
+      $('cells').setAttribute('aria-label', 'This minute\'s time code: ' + pad(fd.hour) + ':' + pad(fd.minute) + ' UTC, day ' + fd.doy + ', year ' + fd.year + ', DST bits ' + fd.dst57 + fd.dst58);
+      setText('dump', C.formatSymbols(f.symbols) + '\nminute ' + fd.minute + ' · hour ' + fd.hour + ' · day ' + fd.doy +
+        ' · year ' + pad(fd.yy) + ' · leap ' + fd.lyi + ' · LSW ' + fd.lsw + ' · DUT1 ' + (fd.dut1 < 0 ? '−' : '+') + (Math.abs(fd.dut1) / 10).toFixed(1) + ' · DST 57/58 ' + fd.dst57 + '/' + fd.dst58);
+    }
+    if (sec !== last.sec || join !== last.join) {
+      for (var j = 0; j < 60; j++) {
+        cells[j].el.classList.toggle('now', j === sec);
+        cells[j].el.classList.toggle('past', live && j < sec && j >= join);
+      }
+      last.sec = sec; last.join = join;
+    }
+    setText('elapsed', !E.running || E.interrupted ? '' : (live ? fmtElapsed(now - E.firstFrameUtc) : 'starting'));
+  }
+
+  function renderDiag(now) {
+    var ctx = E.ctx;
+    setText('d-sr', ctx ? ctx.sampleRate + ' Hz' + (SR_OVERRIDE ? ' (override ' + SR_OVERRIDE + ')' : '') : (SR_OVERRIDE ? 'override ' + SR_OVERRIDE + ' Hz' : 'device default (starts with audio)'));
+    setText('d-lat', ctx ? 'output ' + (typeof ctx.outputLatency === 'number' ? (ctx.outputLatency * 1000).toFixed(1) + ' ms' : 'n/a') +
+      ' · base ' + (typeof ctx.baseLatency === 'number' ? (ctx.baseLatency * 1000).toFixed(1) + ' ms' : 'n/a') : '—');
+    setText('d-map', E.map ? E.map.path + (E.map.latency ? ' (−' + (E.map.latency * 1000).toFixed(1) + ' ms)' : '') : '—');
+    var sr = ctx ? ctx.sampleRate : 48000, o = templateOpts(sr);   // 48000 only picks carrier/keying labels
+    setText('d-car', o.freq === C.CARRIER_HZ ? '20 000 Hz sine (3rd harmonic 60 kHz)' : '1 000 Hz audible debug');
+    setText('d-key', o.lowGain ? '−17 dB (×' + C.LOW_17DB + ')' : 'full off');
+    setText('d-q', settings.quant == null && !ctx ? 'auto (sample rate ÷ 3)' :
+      o.quantScale ? o.quantScale + ' levels' + (settings.quant == null ? ' (auto: ' + sr + ' ÷ 3)' : '') : 'off');
+    setText('d-state', ctx ? ctx.state + (E.interrupted ? ' · interrupted' : '') + ' · t=' + ctx.currentTime.toFixed(2) + ' s · ' + E.nodes.size + ' sources queued' : 'stopped');
+    setText('d-wake', E.wakeState);
+    var lastRec = E.minutes[E.minutes.length - 1];
+    setText('d-anchor', lastRec ? new Date(lastRec.utc).toISOString().slice(11, 16) + ' UTC · correction ' + lastRec.correctionMs.toFixed(1) + ' ms' +
+      (E.reanchors ? ' · ' + E.reanchors + ' mid-minute (audio clock stalled)' : '') : '—');
+    setText('d-missed', String(E.missedTotal));
+    var src = { ntp: 'Worker /time (NTP-style)', trace: '/cdn-cgi/trace second edges', device: 'device clock', test: 'test override' }[TS.source];
+    setText('d-src', src + (TS.rttMs != null ? ' · best RTT ' + TS.rttMs.toFixed(1) + ' ms · ' + TS.samples + ' samples' : '') +
+      (TS.uncertaintyMs != null ? ' · ±' + TS.uncertaintyMs.toFixed(1) + ' ms' : '') + (TS.error ? ' · ' + TS.error : ''));
+    setText('d-off', TS.deviceDeltaMs != null ? 'network − device = ' + fmtMs(TS.deviceDeltaMs) : (TS.stored ? 'last known ' + fmtMs(TS.stored.deviceDeltaMs) + ' (not applied)' : '—'));
+    setText('d-ver', TS.verifiedAt ? ago(Date.now() - TS.verifiedAt) : (TS.stored && TS.stored.at ? ago(Date.now() - TS.stored.at) + ' (stored)' : 'never'));
+    var d = new Date(now);
+    setText('d-tz', tz + ' · ' + localDstInfo(now));
+    setText('d-date', DAYS[d.getUTCDay()] + ' ' + d.getUTCDate() + ' ' + MONTHS[d.getUTCMonth()] + ' ' + d.getUTCFullYear() + ' · day ' + C.dayOfYear(now));
+  }
+
+  function frameLoop() {
+    var now = utcNow(), d = new Date(now);
+    setText('utc', pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds()));
+    setText('local', pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()));
+    renderFrame(now);
+    var pn = performance.now();
+    if (pn - last.slow > 250) {
+      last.slow = pn;
+      setText('tzabbr', tzAbbr(d));
+      setText('ldate', DAYS[d.getDay()] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()]);
+      var st = statusText(now);
+      setText('status', st.main); setText('status-n', st.count); setText('status-detail', st.detail);
+      setText('checklist', E.running ? HINT_TX : HINT_IDLE);
+      renderChip(); renderDiag(now); renderControls();
+    }
+    requestAnimationFrame(frameLoop);
+  }
+
+  /* ---------------- Wiring ---------------- */
+  $('go').addEventListener('click', function () {
+    if (!E.running) start();
+    else if (E.interrupted) { stop(); start(); }
+    else stop();
+  });
+  function resyncNow() { TS.testOverride = false; syncTime(); }
+  $('chip').addEventListener('click', resyncNow);
+  $('c-sync').addEventListener('click', resyncNow);
+
+  // Footer links open their card and bring it into view (no smooth scroll under reduced motion).
+  var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  Array.prototype.forEach.call(document.querySelectorAll('a[data-open]'), function (a) {
+    a.addEventListener('click', function (ev) {
+      var card = $(a.dataset.open);
+      if (!card) return;
+      ev.preventDefault();
+      card.open = true;
+      card.scrollIntoView({ behavior: reduceMotion.matches ? 'auto' : 'smooth', block: 'start' });
+      var s = card.querySelector('summary'); if (s) s.focus({ preventScroll: true });
+    });
+  });
+
+  function applySetting() { if (E.running) E.pendingRebuild = true; }
+  $('c-key').addEventListener('change', function (e) { settings.keying = e.target.value; applySetting(); });
+  $('c-q').addEventListener('change', function (e) {
+    var v = e.target.value.trim();
+    settings.quant = v === '' ? null : Math.max(0, Math.floor(Number(v)) || 0);
+    applySetting();
+  });
+  $('c-aud').addEventListener('change', function (e) { settings.audible = e.target.checked; applySetting(); });
+
+  // Theme
+  var mql = window.matchMedia('(prefers-color-scheme: dark)');
+  function applyTheme(v) {
+    document.documentElement.dataset.theme = v;
+    var dark = v === 'dark' || (v === 'system' && mql.matches);
+    $('meta-theme').setAttribute('content', dark ? '#151412' : '#f4f2ee');
+    var r = document.getElementById('th-' + v); if (r) r.checked = true;
+  }
+  var theme = LS.get('wwvb.theme', 'system');
+  if (['light', 'dark', 'system'].indexOf(theme) < 0) theme = 'system';
+  applyTheme(theme);
+  $('theme').addEventListener('change', function (e) { theme = e.target.value; LS.set('wwvb.theme', theme); applyTheme(theme); });
+  if (mql.addEventListener) mql.addEventListener('change', function () { applyTheme(theme); });
+
+  var VISIBLE_RESYNC_MS = 60000;   // coming back to the page re-syncs if the last check is older than this
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') return;
+    if (E.running) {
+      if (!E.wake || E.wakeState === 'released') acquireWakeLock();
+      if (E.ctx && E.ctx.state !== 'running') E.ctx.resume().catch(function () {});
+    }
+    if (!TS.testOverride && Date.now() - (TS.verifiedAt || 0) > VISIBLE_RESYNC_MS) syncTime();
+  });
+  window.addEventListener('online', function () { if (!TS.testOverride) syncTime(); });
+
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('/sw.js').catch(function () {});
+  }
+
+  /* ---------------- Test API ---------------- */
+  window.WWVB = {
+    encodeMinute: C.encodeMinute,
+    dstBits: C.dstBits,
+    renderSecond: C.renderSecond,
+    renderMinuteSamples: C.renderMinuteSamples,
+    utcNow: utcNow,
+    syncTime: syncTime,
+    get timeSync() {
+      return { source: TS.source, offsetMs: TS.offset, uncertaintyMs: TS.uncertaintyMs, rttMs: TS.rttMs,
+               samples: TS.samples, state: TS.state, verifiedAt: TS.verifiedAt, deviceDeltaMs: TS.deviceDeltaMs,
+               error: TS.error, stored: TS.stored };
+    },
+    // Force corrected UTC = device clock + ms. Cleared by syncTime() via the chip or "Sync time again".
+    setClockOffsetForTest: function (ms) {
+      TS.testOverride = true; TS.source = 'test'; TS.offset = Date.now() - mono() + ms;
+      TS.deviceDeltaMs = ms; TS.uncertaintyMs = 0; TS.state = 'ok'; renderChip(); last.minute = null;
+    },
+    get engine() {
+      var ctx = E.ctx;
+      return { running: E.running, phase: E.phase, interrupted: E.interrupted, state: ctx ? ctx.state : 'closed',
+               sampleRate: ctx ? ctx.sampleRate : null, currentTime: ctx ? ctx.currentTime : null,
+               queued: E.nodes.size, leadIn: !!E.lead, firstFrameUtc: E.firstFrameUtc, nextMinute: E.nextMinute,
+               minutes: E.minutes.map(function (r) { return { utc: r.utc, startTime: ctx ? r.startF / ctx.sampleRate : null, fromSec: r.fromSec, missed: r.missed, correctionMs: r.correctionMs, skipped: r.skipped, reanchor: r.reanchor || null, symbols: r.symbols }; }),
+               reanchors: E.reanchors, driftErrMs: E.driftErrMs,
+               missedTotal: E.missedTotal, map: E.map, templateOpts: E.tOpts, wakeLock: E.wakeState };
+    }
+  };
+
+  renderControls();
+  syncTime();
+  frameLoop();   // first paint synchronously; continues on requestAnimationFrame
+})();
+</script>
+</body>
+</html>

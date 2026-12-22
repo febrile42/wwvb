@@ -1,0 +1,15 @@
+{
+  "name": "wwvb-emulator",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-30",
+  // This deployment's custom domain. Deploying your own copy: remove this line or replace the pattern
+  // with a domain on your own Cloudflare zone (and set "workers_dev": true to use a *.workers.dev URL).
+  "routes": [{ "pattern": "wwvb.joshgister.com", "custom_domain": true }],
+  "workers_dev": false,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // Only /time runs the Worker; every other path is served straight from static assets.
+    "run_worker_first": ["/time"]
+  }
+}

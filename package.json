@@ -1,0 +1,19 @@
+{
+  "name": "wwvb-emulator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sync a radio-controlled watch from a phone speaker where no WWVB signal reaches.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "playwright": "1.64.1",
+    "wrangler": "4.168.0"
+  }
+}
